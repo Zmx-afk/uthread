@@ -14,37 +14,28 @@ _Static_assert(offsetof(NT_TIB, StackBase) == TIB_STACK_BASE, "TIB stack base");
 _Static_assert(offsetof(NT_TIB, StackLimit) == TIB_STACK_LIMIT, "TIB stack limit");
 
 struct uthread {
-    uthread_context context;
-    uthread_scheduler *scheduler;
-    uthread_entry entry;
-    void *arg;
-    void *stack_allocation;
-    uthread_state state;
-    uthread *ready_prev;
-    uthread *ready_next;
-    uthread *all_next;
-    uthread *waiting_for;
+    uthread_context context;      // 寄存器现场
+    uthread_scheduler *scheduler; // 所属调度器
+    uthread_entry entry;          // 入口函数
+    void *arg;                    // 入口参数
+    void *stack_allocation;       // VirtualAlloc 基址
+    uthread_state state;          // 状态
+    uthread *ready_prev;          // 就绪队列前驱
+    uthread *ready_next;          // 就绪队列后继
+    uthread *all_next;            // 所有线程单链表
+    uthread *waiting_for;         // 在等哪个线程
 };
 
 struct uthread_scheduler {
-    uthread_context context;
-    DWORD owner;
-    size_t page_size;
-    uthread *ready_head;
-    uthread *ready_tail;
-    uthread *threads;
-    uthread *current;
+    uthread_context context;  // 调度器自己的现场
+    size_t page_size;         // 系统页大小
+    uthread *ready_head;      // 就绪队列头
+    uthread *ready_tail;      // 就绪队列尾
+    uthread *threads;         // 所有线程链表头
+    uthread *current;         // 当前正在跑的线程
 };
 
-static _Thread_local uthread_scheduler *active_scheduler;
-
-/*
-    判断调度器是否为 NULL、且它的 owner 是否等于当前 OS 线程 ID
-*/
-static int is_owner(const uthread_scheduler *scheduler)
-{
-    return scheduler != NULL && scheduler->owner == GetCurrentThreadId();
-}
+static uthread_scheduler *active_scheduler;
 
 /*
     把 thread 挂到就绪队列尾部，状态设为 READY
@@ -65,16 +56,25 @@ static void enqueue(uthread_scheduler *scheduler, uthread *thread)
     scheduler->ready_tail = thread;
 }
 
+/*
+    从就绪队列摘除
+*/
 static void remove_ready(uthread_scheduler *scheduler, uthread *thread)
 {
-    if (thread->ready_prev != NULL) {
+    if (thread->ready_prev != NULL) 
+    {
         thread->ready_prev->ready_next = thread->ready_next;
-    } else {
+    } 
+    else 
+    {
         scheduler->ready_head = thread->ready_next;
     }
-    if (thread->ready_next != NULL) {
+    if (thread->ready_next != NULL) 
+    {
         thread->ready_next->ready_prev = thread->ready_prev;
-    } else {
+    } 
+    else 
+    {
         scheduler->ready_tail = thread->ready_prev;
     }
     thread->ready_prev = NULL;
@@ -82,7 +82,7 @@ static void remove_ready(uthread_scheduler *scheduler, uthread *thread)
 }
 
 /*
-    释放线程的栈内存（VirtualAlloc 分配的那一整块）。如果已经释放过（指针为 NULL），什么都不做
+    释放协程的栈内存（VirtualAlloc 分配的那一整块）。如果已经释放过（指针为 NULL），什么都不做
 */
 static void release_stack(uthread *thread)
 {
@@ -131,7 +131,6 @@ uthread_scheduler *uthread_scheduler_create(void)
     {
         SYSTEM_INFO info;
         GetSystemInfo(&info);
-        scheduler->owner = GetCurrentThreadId();
         scheduler->page_size = info.dwPageSize;
     }
     return scheduler;
@@ -142,7 +141,7 @@ uthread_scheduler *uthread_scheduler_create(void)
 */
 uthread_result uthread_scheduler_destroy(uthread_scheduler *scheduler)
 {
-    if (!is_owner(scheduler) || active_scheduler == scheduler) {
+    if (scheduler == NULL || active_scheduler == scheduler) {
         return UTHREAD_INVALID_OPERATION;
     }
     uthread *thread = scheduler->threads;
@@ -158,10 +157,11 @@ uthread_result uthread_scheduler_destroy(uthread_scheduler *scheduler)
 
 uthread *uthread_create(uthread_scheduler *scheduler, uthread_entry entry, void *arg)
 {
-    if (!is_owner(scheduler) || entry == NULL) {
+    if (scheduler == NULL || entry == NULL) 
+    {
         return NULL;
     }
-    uthread *thread = calloc(1, sizeof(*thread));
+    uthread *thread = calloc(1, sizeof(uthread));
     if (thread == NULL) {
         return NULL;
     }
@@ -195,21 +195,27 @@ uthread *uthread_create(uthread_scheduler *scheduler, uthread_entry entry, void 
     return thread;
 }
 
+/*
+    整个库的调度循环
+*/
 uthread_result uthread_run(uthread_scheduler *scheduler)
 {
-    if (!is_owner(scheduler) || active_scheduler != NULL) {
+    if (scheduler == NULL || active_scheduler != NULL) 
+    {
         return UTHREAD_INVALID_OPERATION;
     }
 
     active_scheduler = scheduler;
-    while (scheduler->ready_head != NULL) {
+    while (scheduler->ready_head != NULL) 
+    {
         uthread *thread = scheduler->ready_head;
         remove_ready(scheduler, thread);
         scheduler->current = thread;
         thread->state = UTHREAD_RUNNING;
         uthread_switch(&scheduler->context, &thread->context);
         scheduler->current = NULL;
-        if (thread->state == UTHREAD_FINISHED) {
+        if (thread->state == UTHREAD_FINISHED) 
+        {
             release_stack(thread);
         }
     }
@@ -234,7 +240,7 @@ uthread_result uthread_yield(uthread_scheduler *scheduler)
 
 uthread_result uthread_cancel(uthread *thread)
 {
-    if (thread == NULL || !is_owner(thread->scheduler)) {
+    if (thread == NULL) {
         return UTHREAD_INVALID_OPERATION;
     }
     if (thread->state == UTHREAD_READY) {
@@ -283,11 +289,11 @@ uthread_result uthread_join(uthread *thread)
 }
 
 /*
-    返回线程当前状态。非法情况（NULL 或非 owner 线程调用）返回 UTHREAD_STATE_INVALID
+    返回线程当前状态。传入 NULL 时返回 UTHREAD_STATE_INVALID
 */
 uthread_state uthread_get_state(const uthread *thread)
 {
-    if (thread == NULL || !is_owner(thread->scheduler)) 
+    if (thread == NULL)
     {
         return UTHREAD_STATE_INVALID;
     }
